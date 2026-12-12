@@ -6,9 +6,41 @@ description: "Wire a PiKVM to a Raspberry Pi 5, install the verified controller,
 
 # RaspiBlitz PiKVM image build (Draft)
 
-**Draft · first hardware trial, 27 November 2026.** One command on the PiKVM starts a native build on the connected Raspberry Pi 5. Choose **Minimal** for a headless system or **Fatpack** for the LCD configuration, WebUI and preinstalled applications. Each starts from a fresh copy of Raspberry Pi OS. The PiKVM brings the original system back online before making the unsigned `.img.gz` available for collection and manual signing.
+**Draft · first hardware trial 27 November 2026, revised 12 December 2026.** The PiKVM controls the bench. The attached Pi 5 builds a fresh ARM64 **Minimal** (headless) or **Fatpack** (LCD configuration, WebUI and preinstalled apps) image. Allow for downtime on the Pi 5. The controller checks that the original system boots again before it offers the unsigned `.img.gz` for collection.
 
-Setting up a new bench starts with the wiring below. On a provisioned bench, go straight to [Start a build](#start-a-build) or [Collect the image on Windows](#collect-the-image-on-windows).
+**New bench?** [Wire the hardware](#wire-the-pikvm-and-pi-5), [install the kit](#download-and-install-the-controller) and [prepare the inputs and return image](#prepare-the-pikvm-once). Keep the bench on a trusted, isolated LAN. The disposable first boot uses factory credentials.
+
+## Routine operation
+
+On a configured bench, choose **one** way to start. Save the run ID. Starting a second time requests a new build.
+
+| Task | On the PiKVM as root | On Windows in the [pickup script folder](#collect-the-image-on-windows) |
+| --- | --- | --- |
+| Check the inputs and space | `python "$controller" check --variant minimal` | `.\Get-Release.ps1 -Check minimal` |
+| Build Minimal | `python "$controller" start --variant minimal` | `.\Get-Release.ps1 -Build minimal` starts, waits and collects |
+| Build Fatpack | `python "$controller" start --variant fatpack` | `.\Get-Release.ps1 -Build fatpack` starts, waits and collects |
+| Find a run | `python "$controller" list` | `.\Get-Release.ps1 -List` |
+| Collect after `exported` | Leave the export in place | `.\Get-Release.ps1 -RunId RUN_ID` |
+
+Set this variable once per PiKVM shell. The [build procedure](#start-a-build) covers other profiles and starting from a powered-down Pi.
+
+```bash
+controller=/var/lib/kvmd/msd/raspiblitz-image-build/controller/tools/pikvm-minimal/build.py
+```
+
+## How this compares with a manual release
+
+The [manual procedure](dev.md#what-is-the-process-of-creating-a-new-raspberrypi-sd-card-image-release-manually) describes the release goal. The paths differ in how they produce and verify the bytes.
+
+| Manual step | PiKVM equivalent and evidence |
+| --- | --- |
+| Verify Raspberry Pi OS and prepare the card | Verify the vendor signature once below. The controller checks the RAW SHA-256 as it copies the OS to a new virtual disk. A separate read-only USB helper supplies one-run credentials. |
+| Run `build_sdcard.sh` and inspect the output | Pin the full Core commit, installer blob and version. Minimal uses `--fatpack 0 --display headless`. Fatpack builds directly with `--fatpack 1 --display lcd` from a fresh OS on the same pinned revision. It does not patch a previously exported Minimal image. Compare the Core and OS hashes across the pair. |
+| Run `release` and shut down | The guest runs the installed `blitz.release.sh` as admin. Only its final shutdown command is handed back to the controller protocol. Check `guest.log` for warnings. APT errors, failed package audits and a missing release marker stop publication. |
+| Read the card, shrink and compress | The detached virtual disk is the RAW. The controller checks the filesystems and release contents. Pinned PiShrink runs with `-n -s`, leaving first-boot expansion to RaspiBlitz. The controller records RAW and gzip hashes and boots a disposable copy reconstructed from the archive. |
+| Test, keep a template and sign | Keep all four collected files. The archive can reproduce the original RAW using `gzip -dc` and the RAW checksum. The first-boot probe stops at setup. Complete installation, upgrades, feature tests, offline signing and publication remain separate release steps. |
+
+The package repositories and Fatpack component branches can change between runs. Compare `debian_packages` and, for Fatpack, `fatpack_components` in `build.json`. Identical inputs alone do not guarantee byte-for-byte identical builds.
 
 ## Wire the PiKVM and Pi 5
 
@@ -26,7 +58,7 @@ Use a USB **power blocker** that isolates VBUS and passes data to prevent backfe
 
 ### Check the bench before the first build
 
-1. Complete [the two-drive setup](#enable-the-two-usb-drives) below. Boot a disposable image from drive 0 with both drives configured. Verify that the Pi 5 boots over USB after power-up and reboot. A USB-first boot order such as `0xf614` tries USB, SD, then NVMe. The build needs neither a physical microSD in the target nor a data SSD/NVMe. An inserted bootable card or NVMe must not take priority over the USB system disk. [PiKVM multiple drives](https://docs.pikvm.org/msd/#multiple-drives) · [Raspberry Pi boot order](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#BOOT_ORDER)
+1. Complete [the two-drive setup](#enable-the-two-usb-drives) below. Remove the Pi 5 microSD and disconnect other USB disks before starting. The build needs no data drive. The controller hides NVMe on both disposable boots. The guest refuses extra visible disks. Test USB boot from drive 0 after power-up and reboot with both drives configured. A USB-first boot order such as `0xf614` tries USB, SD, then NVMe. [PiKVM multiple drives](https://docs.pikvm.org/msd/#multiple-drives) · [Raspberry Pi boot order](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#BOOT_ORDER)
 2. Verify HDMI capture and SSH. The PowerBlock setup reported 3 A and sometimes requested a button press before USB boot. Confirm a short **reset** pulse acknowledges the prompt.
 3. On the return system, verify that a short **power** pulse triggers an orderly shutdown through its PowerBlock driver. Confirm the guest shuts down and the USB gadget stays detached before changing media. The ATX LED alone cannot establish that shutdown completed.
 
@@ -36,37 +68,55 @@ The download is pinned to a revision of the maintainer’s documentation fork. I
 
 | File | SHA-256 of the download |
 | --- | --- |
-| [Complete PiKVM kit (.tar.gz)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/945b1b392d99b45c6685f68194805ad6f06a9095/static/downloads/pikvm-build-draft/pikvm-build-draft.tar.gz) · [checksum file](https://raw.githubusercontent.com/geco91/raspiblitz-docs/945b1b392d99b45c6685f68194805ad6f06a9095/static/downloads/pikvm-build-draft/pikvm-build-draft.tar.gz.sha256) | `f4fd9619410616ddf787930f30b3d4b48ad202a862b1ca951c9e61b2d7d4d6a5` |
-| [Controller entry point (build.py)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/945b1b392d99b45c6685f68194805ad6f06a9095/static/downloads/pikvm-build-draft/tools/pikvm-minimal/build.py) | `790dda739261d2d3575728b6803c437f106901274738dfb5fd3edc9a71c387b1` |
-| [Windows pickup (Get-Release.ps1)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/945b1b392d99b45c6685f68194805ad6f06a9095/static/downloads/pikvm-build-draft/tools/pikvm-minimal/Get-Release.ps1) | `fe098710045442c38a39ee4787815cb5597edd0847cde1a70a23ec5697deaa49` |
+| [Complete PiKVM kit (.tar.gz)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/pikvm-build-draft.tar.gz) · [checksum file](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/pikvm-build-draft.tar.gz.sha256) | `a97cc5303b441529bc8ed7aa67ee2e2f7f45cc1e23ba22a8da822b6f1f738d62` |
+| [Controller entry point (build.py)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/tools/pikvm-minimal/build.py) | `f1a2c6f4388578ff175d926ae105d551f96069b0308d05f92fb4c7d067a2d08d` |
+| [Windows pickup (Get-Release.ps1)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/tools/pikvm-minimal/Get-Release.ps1) | `77b708dbea430ef4fdffa54c1706126862a629b52d3ee3584afd29c0b27ffbc4` |
 
-For a first installation, run this block as root on the **PiKVM**. It checks the compressed bytes before extraction, verifies all eight installed files, then places the verified directory at the path the pickup script expects. The command stops if a controller already exists. On an existing bench you can compare the installed files with the [per-file checksums](https://raw.githubusercontent.com/geco91/raspiblitz-docs/945b1b392d99b45c6685f68194805ad6f06a9095/static/downloads/pikvm-build-draft/CONTENTS.sha256) before scheduling an update.
+Run this block as root on the **PiKVM**. Leave `update=no` for a first install. For an upgrade, finish all builds and transfers, check the journal for unresolved media, and change only that line to `update=yes`. The block takes the controller lock, verifies the archive and all eight files, and saves the previous controller alongside the new one. It leaves profiles, inputs and exports in place. [Per-file checksums](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/CONTENTS.sha256)
 
 ```bash
 (
   set -eu
   umask 077
+  update=no
   state=/var/lib/kvmd/msd/raspiblitz-image-build
   mountpoint -q /var/lib/kvmd/msd
   kvmd-helper-otgmsd-remount rw
+  test ! -L "$state"
   install -d -m 700 "$state"
-  test ! -e "$state/controller" && test ! -L "$state/controller" || {
+  exec 9>>"$state/.lock"
+  flock -n 9 || { echo "Controller busy" >&2; exit 1; }
+  test ! -L "$state/controller"
+  if [ "$update" = yes ]; then
+    test -f "$state/controller/tools/pikvm-minimal/build.py"
+  elif [ -e "$state/controller" ]; then
     echo "A controller is already installed" >&2
     exit 1
-  }
+  fi
   stage=$(mktemp -d "$state/.controller-install.XXXXXXXX")
   trap 'rm -rf -- "$stage"' EXIT
   cd "$stage"
-  url=https://raw.githubusercontent.com/geco91/raspiblitz-docs/945b1b392d99b45c6685f68194805ad6f06a9095/static/downloads/pikvm-build-draft
+  url=https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft
   curl -fSL "$url/pikvm-build-draft.tar.gz" -o kit.tar.gz
-  printf '%s  %s\n' f4fd9619410616ddf787930f30b3d4b48ad202a862b1ca951c9e61b2d7d4d6a5 kit.tar.gz | sha256sum -c -
+  printf '%s  %s\n' a97cc5303b441529bc8ed7aa67ee2e2f7f45cc1e23ba22a8da822b6f1f738d62 kit.tar.gz | sha256sum -c -
   mkdir controller
   tar --no-same-owner --no-same-permissions -xzf kit.tar.gz -C controller
   (cd controller && sha256sum -c CONTENTS.sha256)
-  mv -T --no-clobber controller "$state/controller"
-  test ! -d controller
+  python -B controller/tools/pikvm-minimal/build.py --help >/dev/null
+  if [ "$update" = yes ]; then
+    backup="$state/controller.before-$(date -u +%Y%m%dT%H%M%SZ)"
+    mv -T --no-clobber "$state/controller" "$backup"
+    test ! -e "$state/controller"
+    echo "Previous kit saved at $backup"
+  fi
+  if ! mv -T --no-clobber controller "$state/controller" || [ -d controller ]; then
+    if [ "$update" = yes ]; then mv -T --no-clobber "$backup" "$state/controller"; fi
+    exit 1
+  fi
 )
 ```
+
+After an update, refresh [the Windows script](#collect-the-image-on-windows) too. Run `check` before starting a job. To roll back with the bench idle, take the same lock, rename only `controller` to an unused name and move the saved `controller.before-…` back to `controller`. Restore the matching Windows script.
 
 ## Prepare the PiKVM once
 
@@ -169,14 +219,20 @@ Optional profile values are integers in bytes. `minimal_working_bytes` defaults 
 
 ## Start a build
 
-As **root on the PiKVM**, run the command for one variant. Begin with Minimal when commissioning a bench. The normal starting state is the configured return image running on drive 0 with SSH available and drive 1 empty. The controller prints the run ID and starts a systemd service that survives closing the operator's terminal.
+As **root on the PiKVM**, begin with Minimal. The normal starting state is the configured return image running on drive 0 with SSH available and drive 1 empty. First run the preflight. It checks the local tools, USB slots, return-system address and MAC, read access to the ATX API, available storage, GitHub branch and installer blob, and both input hashes. Reading the OS image can take several minutes. This command makes no power or media changes and performs no cleanup.
 
 ```bash
 controller=/var/lib/kvmd/msd/raspiblitz-image-build/controller/tools/pikvm-minimal/build.py
+python "$controller" check --variant minimal
+```
+
+Continue after `Preflight passed`. Check the printed version, branch, full commit and target size against your release plan. The default profile is also used by Windows. For an alternate JSON profile, put its absolute path immediately after `check` and `start` in both commands. For Fatpack substitute `fatpack` in both. If the Pi 5 is already shut down and USB detach is confirmed, append `--pi-stopped` to both commands. The controller still restores the return image.
+
+```bash
 python "$controller" start --variant minimal
 ```
 
-For a separate Fatpack build, use `python "$controller" start --variant fatpack`. Run one job at a time. When starting from a confirmed powered-down Pi 5 with its USB gadget detached, append `--pi-stopped`. The controller still restores the configured return image after that run.
+Save the printed run ID. The systemd service keeps running if you close the operator terminal. Start one job at a time and leave both drives alone until it finishes. In a new shell, set `controller` again before listing runs. Use Ctrl+C to leave the journal.
 
 ```bash
 python "$controller" list
@@ -184,7 +240,16 @@ python "$controller" list
 journalctl -fu rb-release-RUN_ID
 ```
 
-**Success is the status `exported`.** The guest finishes the installer and release cleanup, signals readiness and shuts down. The PiKVM waits for stable USB detach, audits the filesystems, shrinks and compresses the image, then verifies the RAW hash while expanding the archive into a disposable boot copy. That copy boots on the Pi 5 at the target capacity. Fatpack also has to serve its WebUI and setup API over the LAN and pass its application-space checks. The controller then restores drive 0 and checks the return system’s SSH identity. The unsigned files are under `/var/lib/kvmd/msd/raspiblitz-image-build/RUN_ID/export/` until collection.
+**Collect only after `exported`.** The guest finishes the installer and release cleanup, signals readiness and shuts down. The PiKVM waits for stable USB detach, audits the filesystems, shrinks and compresses the image, then verifies the RAW hash while expanding the archive into a disposable boot copy. That copy boots on the Pi 5 at the target capacity. A responsive SSH port alone is insufficient. The probe must observe one of these states on the diskless test bench.
+
+| State and phase | Meaning |
+| --- | --- |
+| `noHDD / boot` with `>=1TB` | Drive discovery finished and is waiting for storage. |
+| `waitsetup / setup` with `Please start Setup` | The setup prompt is available. |
+
+Minimal records the result from the guest in `minimal_setup_probe`. During this probe the guest can announce a restart to expand the root filesystem. The controller waits for one such restart, verifies the pinned SSH identity, root UUID, version and a new boot ID, then checks that the mounted filesystem covers at least 90% of the partition. This catches a partition that grew while its filesystem stayed small. The build SSH session still fails on any unexpected disconnect.
+
+Fatpack must serve the expected WebUI, return matching setup status locally and over the LAN, and pass its application-space checks. See `fatpack_web_probe`. The controller then restores drive 0 and checks the return system’s SSH identity. The unsigned files stay under `/var/lib/kvmd/msd/raspiblitz-image-build/RUN_ID/export/` until collection. Verify application health and chain sync separately on a return system running a node.
 
 ### Capacity for a run
 
@@ -198,6 +263,8 @@ The published Raspberry Pi images target a **64 GB microSD**. Set `target_bytes`
 | Build and Windows pickup | about 53 min | about 4 h 6 min |
 
 The controller checks the larger of the input RAW size and a variant allowance (10 GiB Minimal, 32 GiB Fatpack), plus the configured reserve, before starting. This is an entry check. In the Fatpack trial the media store started with **76.41 GB** free and reached a sampled low of **30.22 GB**. Budget for the measured peak and future growth. The finished Fatpack left 24.15 GB below the 64 GB target and 2.40 GB available to ordinary applications immediately after its first boot. See `storage_min_sampled_free_bytes`, `target_spare_bytes` and the Fatpack free-space measurements in your own `build.json`.
+
+With the default reserve and the example OS, the minimum to start is **18 GiB for Minimal** and **40 GiB for Fatpack**. The measured Fatpack peak plus the 8 GiB reserve amounts to about **55 GB**. Allow more for growth. If the check reports too little space, collect outstanding exports before retrying. Do not lower the reserve to force a run.
 
 ## Collect the image on Windows
 
@@ -214,32 +281,39 @@ Read the host fingerprint on the PiKVM console with `ssh-keygen -lf /etc/ssh/ssh
 Download the pickup script once in PowerShell. Verify it before running it. If PowerShell flags the downloaded file, `Unblock-File` below applies only to the file that passed the check.
 
 ```powershell
-$uri = 'https://raw.githubusercontent.com/geco91/raspiblitz-docs/945b1b392d99b45c6685f68194805ad6f06a9095/static/downloads/pikvm-build-draft/tools/pikvm-minimal/Get-Release.ps1'
+$uri = 'https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/tools/pikvm-minimal/Get-Release.ps1'
 Invoke-WebRequest -Uri $uri -OutFile .\Get-Release.ps1 -UseBasicParsing
-$expected = 'fe098710045442c38a39ee4787815cb5597edd0847cde1a70a23ec5697deaa49'
+$expected = '77b708dbea430ef4fdffa54c1706126862a629b52d3ee3584afd29c0b27ffbc4'
 if ((Get-FileHash .\Get-Release.ps1 -Algorithm SHA256).Hash -ne $expected) {
     throw 'Pickup script checksum mismatch'
 }
 Unblock-File -LiteralPath .\Get-Release.ps1
 ```
 
-To **collect a finished run**, execute `.\Get-Release.ps1` when exactly one export is waiting. To choose a run or destination, use the ID printed by the controller.
+To **collect a finished run**, execute `.\Get-Release.ps1` when exactly one export is waiting. Otherwise list runs and replace `RUN_ID` with an `exported` ID. Choose a destination with room for the archive. Keep the same destination when resuming.
 
 ```powershell
+.\Get-Release.ps1 -List | Where-Object Status -eq exported | Format-List
 .\Get-Release.ps1 -RunId RUN_ID -Destination 'D:\Releases'
 ```
 
-To **start and collect with one command**, execute `.\Get-Release.ps1 -Build minimal` or `.\Get-Release.ps1 -Build fatpack`. The PiKVM owns the build. Windows waits, downloads and verifies the result.
+Check `Archive`, `Bytes` and `Commit` before choosing. Two builds on the same day can have the same filename. Their run IDs keep them separate. The new `-List` and `-Check` commands require the matching controller. On an older installation, use `python "$controller" list` on the PiKVM and collect by ID before updating.
 
-By default, the archive is in **`$HOME\Downloads\RaspiBlitz\RUN_ID\`**. The script prints its full path. Keep the `.img.gz`, its `.img.gz.sha256`, the uncompressed `.img.sha256` and `build.json` together. The script checks the downloaded length and SHA-256 and checks both checksum files against the manifest. Only after that succeeds does it acknowledge the transfer, release the remote export space and set the run to `downloaded`. For release, take the verified **compressed file** to the maintainer’s signing machine. Recheck its hash there and sign those bytes. [Manual release and signing notes](dev.md#what-is-the-process-of-creating-a-new-raspberrypi-sd-card-image-release-manually)
+To **start and collect with one command**, execute `.\Get-Release.ps1 -Build minimal` or `.\Get-Release.ps1 -Build fatpack`. The PiKVM owns the build. Windows waits, downloads and verifies the result. To check a bench without starting, use `.\Get-Release.ps1 -Check minimal` or `.\Get-Release.ps1 -Check fatpack`.
+
+By default, the archive is in **`$HOME\Downloads\RaspiBlitz\RUN_ID\`**. Keep the `.img.gz`, its `.img.gz.sha256`, the uncompressed `.img.sha256` and `build.json` together. Windows checks both checksum files, hashes the compressed bytes and streams the decompressed bytes through SHA-256 without writing a second image. Both lengths must match the manifest. Older Minimal builds without a recorded setup state show a warning. Verify their setup separately.
+
+**A successful pickup frees the remote export.** The script publishes the local directory before sending the receipt. The status changes to `downloaded`. Back up the local files. For release, compare the printed archive hash with the PiKVM journal, check the source revision in `build.json` and take the verified **compressed file** to the offline signing machine. Recheck its hash there and sign those exact bytes. Keep signing keys off the bench. [Manual release and signing notes](dev.md#what-is-the-process-of-creating-a-new-raspberrypi-sd-card-image-release-manually)
 
 ## Recover an interrupted run
 
 | What happened | What to do |
 | --- | --- |
 | Windows terminal or download disconnected | Look up the run with `list`. Once it shows `exported`, repeat `Get-Release.ps1 -RunId RUN_ID` with the same destination. SFTP resumes a partial file. The same command retries an interrupted acknowledgement from the verified local copy. |
+| Broken partial download | The rejected archive is kept under `.rejected-…` in the destination. Check free space and repeat the printed command. If the RAW digest or the sidecars disagree, keep the export and investigate before signing. |
+| `start` printed an ID but `list` has no entry | Check `journalctl -u rb-release-RUN_ID`. An early failure such as a busy lock or insufficient storage can occur before a run directory exists. |
 | PiKVM lost the build SSH session to the Pi 5 | The run fails. A local timer stops the guest build and requests power-off. Check `journalctl -u rb-release-RUN_ID` and the run’s `guest.log`. After confirmed shutdown, stable USB detach and recovery of the return system, the operator can start a fresh run. |
-| Shutdown or medium ownership is unclear | Leave the media in place. Check HDMI, gadget state and the journal. Resolve the target state before ejecting or clearing any image. A failed attempt with detached media can appear as `failed-detached`. |
+| Shutdown or medium ownership is unclear | Leave the media in place. A USB wait allows up to 15 minutes and requires five uninterrupted seconds of detach. Check HDMI, `cat /sys/class/udc/*/state` and both `kvmd-otgmsd -i 0` and `-i 1`. Neither the LED nor loss of SSH proves power-off. If `media-reserved` persists after the service exits, resolve the shutdown and media ownership before touching any image or held helper. `failed-detached` means no approved export. Check the return system before retrying. |
 | Insufficient free space | Check `df -h /var/lib/kvmd/msd` and `list`. Collect older `exported` runs. A new build cleans its recognized detached work files and preserves uncollected exports and diagnostic logs. |
 
 To exercise the shutdown timer during commissioning, run `python "$controller" abort-probe` from the normal return-system state. It uses a disposable build copy and intentionally interrupts the guest SSH session. Check the journal, the restored return system and the final status `abort-tested` before relying on unattended operation.
