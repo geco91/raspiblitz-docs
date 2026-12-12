@@ -58,6 +58,8 @@ Use a USB **power blocker** that isolates VBUS and passes data to prevent backfe
 
 ### Check the bench before the first build
 
+Use a dedicated Pi 5. Check its firmware with `rpi-eeprom-update` and confirm the boot order before commissioning. The [native bootstrap in the example revision](https://github.com/geco91/raspiblitz/blob/9bece9d6852f0d6b951106c6cc8534666c925ef8/home.admin/_bootstrap.sh#L553-L572) can schedule an EEPROM update on older firmware. That change persists on the Pi after the disposable disk is gone.
+
 1. Complete [the two-drive setup](#enable-the-two-usb-drives) below. Remove the Pi 5 microSD and disconnect other USB disks before starting. The build needs no data drive. The controller hides NVMe on both disposable boots. The guest refuses extra visible disks. Test USB boot from drive 0 after power-up and reboot with both drives configured. A USB-first boot order such as `0xf614` tries USB, SD, then NVMe. [PiKVM multiple drives](https://docs.pikvm.org/msd/#multiple-drives) · [Raspberry Pi boot order](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#BOOT_ORDER)
 2. Verify HDMI capture and SSH. The PowerBlock setup reported 3 A and sometimes requested a button press before USB boot. Confirm a short **reset** pulse acknowledges the prompt.
 3. On the return system, verify that a short **power** pulse triggers an orderly shutdown through its PowerBlock driver. Confirm the guest shuts down and the USB gadget stays detached before changing media. The ATX LED alone cannot establish that shutdown completed.
@@ -68,11 +70,13 @@ The download is pinned to a revision of the maintainer’s documentation fork. I
 
 | File | SHA-256 of the download |
 | --- | --- |
-| [Complete PiKVM kit (.tar.gz)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/pikvm-build-draft.tar.gz) · [checksum file](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/pikvm-build-draft.tar.gz.sha256) | `a97cc5303b441529bc8ed7aa67ee2e2f7f45cc1e23ba22a8da822b6f1f738d62` |
-| [Controller entry point (build.py)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/tools/pikvm-minimal/build.py) | `f1a2c6f4388578ff175d926ae105d551f96069b0308d05f92fb4c7d067a2d08d` |
-| [Windows pickup (Get-Release.ps1)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/tools/pikvm-minimal/Get-Release.ps1) | `77b708dbea430ef4fdffa54c1706126862a629b52d3ee3584afd29c0b27ffbc4` |
+| [Complete PiKVM kit (.tar.gz)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/27ad751e6747c895bca187b7631a05bdc48ed531/static/downloads/pikvm-build-draft/pikvm-build-draft.tar.gz) · [checksum file](https://raw.githubusercontent.com/geco91/raspiblitz-docs/27ad751e6747c895bca187b7631a05bdc48ed531/static/downloads/pikvm-build-draft/pikvm-build-draft.tar.gz.sha256) | `aed16df23d20aad2f00f4d5de85c491a0b061cadeeab1b22ed9902e7b66566ae` |
+| [Controller entry point (build.py)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/27ad751e6747c895bca187b7631a05bdc48ed531/static/downloads/pikvm-build-draft/tools/pikvm-minimal/build.py) | `8333dbe6e857f3f52b5ffe54648f33e70ca30b77c3c633f53164b2108e04cb03` |
+| [Windows pickup (Get-Release.ps1)](https://raw.githubusercontent.com/geco91/raspiblitz-docs/27ad751e6747c895bca187b7631a05bdc48ed531/static/downloads/pikvm-build-draft/tools/pikvm-minimal/Get-Release.ps1) | `77b708dbea430ef4fdffa54c1706126862a629b52d3ee3584afd29c0b27ffbc4` |
 
-Run this block as root on the **PiKVM**. Leave `update=no` for a first install. For an upgrade, finish all builds and transfers, check the journal for unresolved media, and change only that line to `update=yes`. The block takes the controller lock, verifies the archive and all eight files, and saves the previous controller alongside the new one. It leaves profiles, inputs and exports in place. [Per-file checksums](https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/CONTENTS.sha256)
+Run this block as root on the **PiKVM**. Leave `update=no` for a first install. For an upgrade, finish all builds and transfers, check the journal for unresolved media, and change only that line to `update=yes`. The block takes the controller lock, verifies the archive and all eight files, and saves the previous controller alongside the new one. It leaves profiles, inputs and exports in place. [Per-file checksums](https://raw.githubusercontent.com/geco91/raspiblitz-docs/27ad751e6747c895bca187b7631a05bdc48ed531/static/downloads/pikvm-build-draft/CONTENTS.sha256)
+
+Use a trusted PiKVM with a private build directory owned by root. The media store must be controlled by root or the local `kvmd` account. Updates require GNU `mv` with `--exchange --no-copy` and filesystem support for exchanging directories. If unavailable, the running version stays in place. Inspect any staged directory before retrying.
 
 ```bash
 (
@@ -81,9 +85,22 @@ Run this block as root on the **PiKVM**. Leave `update=no` for a first install. 
   update=no
   state=/var/lib/kvmd/msd/raspiblitz-image-build
   mountpoint -q /var/lib/kvmd/msd
+  case $(stat -c '%U:%a' /var/lib/kvmd/msd) in
+    root:7[05][05]|kvmd:7[05][05]) ;;
+    *) echo "Check the media store owner and permissions" >&2; exit 1 ;;
+  esac
   kvmd-helper-otgmsd-remount rw
   test ! -L "$state"
-  install -d -m 700 "$state"
+  if [ ! -e "$state" ]; then mkdir -m 700 "$state"; fi
+  test -d "$state" && test "$(stat -c '%u:%a' "$state")" = 0:700 || {
+    echo "Expected a root-owned build directory with mode 0700" >&2
+    exit 1
+  }
+  test ! -L "$state/.lock"
+  if [ -e "$state/.lock" ]; then
+    test -f "$state/.lock"
+    test "$(stat -c '%u:%h' "$state/.lock")" = 0:1
+  fi
   exec 9>>"$state/.lock"
   flock -n 9 || { echo "Controller busy" >&2; exit 1; }
   test ! -L "$state/controller"
@@ -96,27 +113,27 @@ Run this block as root on the **PiKVM**. Leave `update=no` for a first install. 
   stage=$(mktemp -d "$state/.controller-install.XXXXXXXX")
   trap 'rm -rf -- "$stage"' EXIT
   cd "$stage"
-  url=https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft
+  url=https://raw.githubusercontent.com/geco91/raspiblitz-docs/27ad751e6747c895bca187b7631a05bdc48ed531/static/downloads/pikvm-build-draft
   curl -fSL "$url/pikvm-build-draft.tar.gz" -o kit.tar.gz
-  printf '%s  %s\n' a97cc5303b441529bc8ed7aa67ee2e2f7f45cc1e23ba22a8da822b6f1f738d62 kit.tar.gz | sha256sum -c -
+  printf '%s  %s\n' aed16df23d20aad2f00f4d5de85c491a0b061cadeeab1b22ed9902e7b66566ae kit.tar.gz | sha256sum -c -
   mkdir controller
   tar --no-same-owner --no-same-permissions -xzf kit.tar.gz -C controller
   (cd controller && sha256sum -c CONTENTS.sha256)
   python -B controller/tools/pikvm-minimal/build.py --help >/dev/null
   if [ "$update" = yes ]; then
     backup="$state/controller.before-$(date -u +%Y%m%dT%H%M%SZ)"
-    mv -T --no-clobber "$state/controller" "$backup"
-    test ! -e "$state/controller"
+    mv -T --no-clobber controller "$backup"
+    test ! -d controller
+    mv -T --exchange --no-copy "$backup" "$state/controller"
     echo "Previous kit saved at $backup"
-  fi
-  if ! mv -T --no-clobber controller "$state/controller" || [ -d controller ]; then
-    if [ "$update" = yes ]; then mv -T --no-clobber "$backup" "$state/controller"; fi
-    exit 1
+  else
+    mv -T --no-clobber controller "$state/controller"
+    test ! -d controller
   fi
 )
 ```
 
-After an update, refresh [the Windows script](#collect-the-image-on-windows) too. Run `check` before starting a job. To roll back with the bench idle, take the same lock, rename only `controller` to an unused name and move the saved `controller.before-…` back to `controller`. Restore the matching Windows script.
+After an update, refresh [the Windows script](#collect-the-image-on-windows) too. Run `check` before starting a job. To roll back with the bench idle, take the same lock and repeat the `mv -T --exchange --no-copy` command with the printed backup path and the installed controller directory. Restore the matching Windows script.
 
 ## Prepare the PiKVM once
 
@@ -281,7 +298,7 @@ Read the host fingerprint on the PiKVM console with `ssh-keygen -lf /etc/ssh/ssh
 Download the pickup script once in PowerShell. Verify it before running it. If PowerShell flags the downloaded file, `Unblock-File` below applies only to the file that passed the check.
 
 ```powershell
-$uri = 'https://raw.githubusercontent.com/geco91/raspiblitz-docs/c4f9bb9c2eb5339908c59c6891a36cac9b925a6d/static/downloads/pikvm-build-draft/tools/pikvm-minimal/Get-Release.ps1'
+$uri = 'https://raw.githubusercontent.com/geco91/raspiblitz-docs/27ad751e6747c895bca187b7631a05bdc48ed531/static/downloads/pikvm-build-draft/tools/pikvm-minimal/Get-Release.ps1'
 Invoke-WebRequest -Uri $uri -OutFile .\Get-Release.ps1 -UseBasicParsing
 $expected = '77b708dbea430ef4fdffa54c1706126862a629b52d3ee3584afd29c0b27ffbc4'
 if ((Get-FileHash .\Get-Release.ps1 -Algorithm SHA256).Hash -ne $expected) {
@@ -314,6 +331,7 @@ By default, the archive is in **`$HOME\Downloads\RaspiBlitz\RUN_ID\`**. Keep the
 | `start` printed an ID but `list` has no entry | Check `journalctl -u rb-release-RUN_ID`. An early failure such as a busy lock or insufficient storage can occur before a run directory exists. |
 | PiKVM lost the build SSH session to the Pi 5 | The run fails. A local timer stops the guest build and requests power-off. Check `journalctl -u rb-release-RUN_ID` and the run’s `guest.log`. After confirmed shutdown, stable USB detach and recovery of the return system, the operator can start a fresh run. |
 | Shutdown or medium ownership is unclear | Leave the media in place. A USB wait allows up to 15 minutes and requires five uninterrupted seconds of detach. Check HDMI, `cat /sys/class/udc/*/state` and both `kvmd-otgmsd -i 0` and `-i 1`. Neither the LED nor loss of SSH proves power-off. If `media-reserved` persists after the service exits, resolve the shutdown and media ownership before touching any image or held helper. `failed-detached` means no approved export. Check the return system before retrying. |
+| `First-boot poweroff unconfirmed` | A reboot can interrupt USB briefly. Drive 0 stays reserved. Watch HDMI, confirm a clean shutdown from the guest and sustained USB detach, then restore the recorded return image as writable on drive 0. Check its SSH identity before retrying. |
 | Insufficient free space | Check `df -h /var/lib/kvmd/msd` and `list`. Collect older `exported` runs. A new build cleans its recognized detached work files and preserves uncollected exports and diagnostic logs. |
 
 To exercise the shutdown timer during commissioning, run `python "$controller" abort-probe` from the normal return-system state. It uses a disposable build copy and intentionally interrupts the guest SSH session. Check the journal, the restored return system and the final status `abort-tested` before relying on unattended operation.
