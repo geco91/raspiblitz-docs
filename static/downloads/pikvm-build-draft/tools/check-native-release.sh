@@ -56,7 +56,11 @@ for path in "$boot/stop" "$boot/network-config" "$boot/network-config.txt" "$boo
     "$root/etc/systemd/system/raspiblitz-image-bootstrap.service" \
     "$root/etc/systemd/system/multi-user.target.wants/raspiblitz-image-bootstrap.service" \
     "$root/usr/local/lib/raspiblitz-image-guest.sh" "$root/var/log/raspiblitz-image-bootstrap.log" \
-    "$root/home/admin/stop" "$root/home/blitzapi/blitz_api/.env" \
+    "$root/home/admin/stop" "$root/home/blitzapi/blitz_api/.env" "$root/var/lib/redis/dump.rdb" \
+    "$boot/raspiblitz-image-probe" "$root/etc/ssh/raspiblitz-test-ecdsa" \
+    "$root/etc/ssh/sshd_config.d/00-raspiblitz-test.conf" \
+    "$root/etc/systemd/system/raspiblitz-test-poweroff.timer" \
+    "$root/etc/systemd/system/timers.target.wants/raspiblitz-test-poweroff.timer" \
     "$root/etc/ssh/rb_handbuch_host_ed25519" "$root/etc/ssh/sshd_config.d/00-rb-handbuch.conf" \
     "$root/etc/sudoers.d/010_rb_handbuch" "$root/var/lib/raspiblitz-agent" "$root"/var/lib/rb-handbuch-*; do
     if [[ -e $path || -L $path ]]; then finding "Retained build state (${path#"$root"/})"; fi

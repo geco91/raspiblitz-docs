@@ -9,18 +9,55 @@ timer=raspiblitz-image-lease.timer
 job=raspiblitz-image-job.service
 
 check_build_disk() {
-    local root_device root_disk disks
+    # Native release may fsck an inserted microSD. Accept exactly the two
+    # controller disks, even if the kernel assigned them in reverse order.
+    local helper_uuid=$1 helper root_device root_disk disks name kind transport ro
+    local found_root=0 found_helper=0 fs uuid
+    helper=$(readlink -e -- "/dev/disk/by-uuid/$helper_uuid") || return 1
     root_device=$(findmnt -nro SOURCE /) || return 1
     root_disk=$(lsblk -dnro PKNAME -- "$root_device") || return 1
-    disks=$(lsblk -dnro NAME,TYPE) || return 1
-    if [[ -z $root_disk ]] || ! grep -Fxq -- "$root_disk disk" <<< "$disks"; then
-        echo 'Could not identify the root partition in the disk inventory.' >&2
+    disks=$(lsblk -dnro NAME,TYPE,TRAN,RO) || return 1
+    while read -r name kind transport ro; do
+        if [[ $name =~ ^(loop|zram|ram)[0-9]+$ ]]; then
+            continue
+        elif [[ $name == "$root_disk" && $kind == disk && $transport == usb && $ro == 0 ]]; then
+            found_root=1
+        elif [[ /dev/$name == "$helper" && $kind == disk && $transport == usb && $ro == 1 ]]; then
+            found_helper=1
+        else
+            printf 'Unexpected disk or access mode on the build Pi: %s\n' "$name" >&2
+            return 1
+        fi
+    done <<< "$disks"
+    if (( !found_root || !found_helper )); then
+        echo 'Expected the USB root and helper disks.' >&2
         return 1
     fi
-    if grep -Eq '^nvme' <<< "$disks"; then
-        echo 'Physical NVMe visible on the build Pi.' >&2
+    fs=$(blkid -p -s TYPE -o value -- "$helper") || return 1
+    uuid=$(blkid -p -s UUID -o value -- "$helper") || return 1
+    if [[ $fs != ext2 || $uuid != "$helper_uuid" ]]; then
+        echo 'Expected a writable USB root and the read-only whole-disk ext2 helper.' >&2
         return 1
     fi
+}
+
+check_packages() {
+    local issues
+    issues=$(dpkg --audit) || return 1
+    if [[ -n $issues ]]; then
+        printf 'Package audit failed:\n%s\n' "$issues" >&2
+        return 1
+    fi
+}
+
+run_release() {
+    # Older release helpers continue after failed upgrades. Check the release
+    # output as well as the process exit code (pipefail), keeping it live.
+    runuser -u admin -- bash < "$runtime/release.sh" 2>&1 | awk '
+        { print; fflush() }
+        /^(E: |dpkg: error|W: Failed to fetch |W: Some index files failed to download)/ { failed=1 }
+        END { if (failed) exit 1 }
+    '
 }
 
 bootstrap() {
@@ -29,7 +66,6 @@ bootstrap() {
     mountpoint -q "$boot"
     [[ $(findmnt -no FSTYPE /run) == tmpfs ]]
     [[ $(tr -d '\0' </proc/device-tree/model) == 'Raspberry Pi 5 '* ]]
-    check_build_disk
     install -d -m 700 "$runtime" "$runtime/source"
     device="/dev/disk/by-uuid/$helper_uuid"
     for ((attempt=0; attempt<40; attempt++)); do
@@ -37,6 +73,8 @@ bootstrap() {
         sleep 1
     done
     [[ -b $device ]]
+    check_build_disk "$helper_uuid"
+    printf '%s\n' "$helper_uuid" > "$runtime/helper-uuid"
     mount -o ro,nosuid,nodev,noexec -- "$device" "$runtime/source"
     # Read only the nonsecret build profile until the root identity is checked
     # and swap is disabled. Key material must stay off the exported disk.
@@ -157,7 +195,7 @@ start_apt_tor() {
     systemd-run --unit=raspiblitz-image-apt-tor --service-type=exec --uid=debian-tor \
         --property="StandardOutput=append:$data/tor.log" --property=StandardError=inherit \
         "$(command -v tor)" --defaults-torrc "$data/torrc" -f "$data/torrc" --DataDirectory "$data" \
-        --ClientOnly 1 --ExitRelay 0 --RunAsDaemon 0 --SocksPort 127.0.0.1:9050 --Log 'notice stdout'
+        --ClientOnly 1 --ExitRelay 0 --RunAsDaemon 0 --SocksPort '127.0.0.1:9050 IsolateDestAddr' --Log 'notice stdout'
     for ((attempt=0; attempt<90; attempt++)); do
         if grep -Fq 'Bootstrapped 100%' "$data/tor.log"; then
             echo 'Temporary Tor APT transport bootstrapped.'
@@ -353,7 +391,7 @@ build() {
     bitcoind --version | sed -n '1p'
     tor --version | sed -n '1p'
     [[ -x /usr/bin/snowflake-proxy && -x /usr/bin/snowflake-client ]]
-    [[ -z $(dpkg --audit) ]]
+    check_packages
 
     # Use the installed release helper, handing its last poweroff to this job
     # so we can record completion after cleanup, with the temporary SSH still up.
@@ -363,8 +401,9 @@ build() {
     if [[ -s /etc/apt/sources.list.d/tor.list ]] && grep -q '^deb .*tor+' /etc/apt/sources.list.d/tor.list; then
         start_apt_tor
     fi
-    runuser -u admin -- bash < "$runtime/release.sh"
-    [[ -z $(dpkg --audit) ]]
+    check_build_disk "$(< "$runtime/helper-uuid")"
+    run_release
+    check_packages
     grep -Fxq "codeRelease=\"${COMMIT:0:4}\"" /home/admin/_version.info
     # APT can return zero while keeping stale indexes. Require a strict update
     # after Tor and other prerequisites have been installed and started.

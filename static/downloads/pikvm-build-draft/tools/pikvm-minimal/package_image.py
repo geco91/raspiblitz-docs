@@ -13,8 +13,9 @@ import subprocess
 
 
 CHUNK = 1024 * 1024
-SPARSE_BLOCK = 64 * 1024
+SPARSE_BLOCK = 4096
 ZERO_BLOCK = bytes(SPARSE_BLOCK)
+ZERO_CHUNK = bytes(CHUNK)
 GADGETS = Path('/sys/kernel/config/usb_gadget')
 
 
@@ -35,6 +36,16 @@ def _feed_raw(raw, sink):
             sink.write(block)
             digest.update(block)
     return digest.hexdigest()
+
+
+def _check_frozen(path, before, stream=None):
+    current = path.lstat()
+    # Compare timestamps on the same handle and verify the pathname separately.
+    after = os.fstat(stream.fileno()) if stream is not None else current
+    if (not os.path.samestat(before, current) or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns
+            or after.st_nlink != 1):
+        raise RuntimeError(f'{path.name} changed while it was being packaged')
 
 
 def _compress(image, archive, check_space):
@@ -64,10 +75,7 @@ def _compress(image, archive, check_space):
                     compressor.kill()
         packed.flush()
         os.fsync(packed.fileno())
-        after = os.fstat(raw.fileno())
-        if (not os.path.samestat(after, image.stat(follow_symlinks=False)) or before.st_size != after.st_size
-                or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
-            raise RuntimeError('The cold RAW image changed while it was being packaged')
+        _check_frozen(image, before, raw)
         return digest
 
 
@@ -84,29 +92,46 @@ class _ArchiveReader:
         return block
 
 
+def _data_ranges(block):
+    """Keep 4 KiB holes without splitting consecutive data into small writes."""
+    if block == ZERO_CHUNK:
+        return
+    if len(block) == CHUNK and ZERO_BLOCK not in block:
+        yield 0, len(block)
+        return
+    start = None
+    for offset in range(0, len(block), SPARSE_BLOCK):
+        part = block[offset:offset + SPARSE_BLOCK]
+        if part == ZERO_BLOCK[:len(part)]:
+            if start is not None:
+                yield start, offset
+                start = None
+        elif start is None:
+            start = offset
+    if start is not None:
+        yield start, len(block)
+
+
 def _unpack(archive, data, raw_bytes, expected, target_bytes, check_space):
     digest = hashlib.sha256()
     total = 0
     with archive.open('rb') as source:
+        before = os.fstat(source.fileno())
         reader = _ArchiveReader(source)
         with gzip.GzipFile(fileobj=reader, mode='rb') as packed:
             while block := packed.read(CHUNK):
+                base = total
                 total += len(block)
                 if total > raw_bytes:
                     raise RuntimeError('Archive expands beyond the original RAW size')
                 digest.update(block)
-                if ZERO_BLOCK not in block:
-                    check_space(len(block))
-                    data.write(block)
-                    continue
-                # Keep zero-filled regions as holes, including inside mixed chunks.
-                for offset in range(0, len(block), SPARSE_BLOCK):
-                    part = block[offset:offset + SPARSE_BLOCK]
-                    if part == ZERO_BLOCK[:len(part)]:
-                        data.seek(len(part), os.SEEK_CUR)
-                    else:
-                        check_space(len(part))
-                        data.write(part)
+                ranges = list(_data_ranges(block))
+                if ranges:
+                    check_space(sum(end - start for start, end in ranges))
+                    for start, end in ranges:
+                        data.seek(base + start)
+                        data.write(block[start:end])
+        _check_frozen(archive, before, source)
     if total != raw_bytes or digest.hexdigest() != expected:
         raise RuntimeError('Restored archive does not match the frozen RAW image')
     data.truncate(target_bytes)
@@ -118,14 +143,15 @@ def _unpack(archive, data, raw_bytes, expected, target_bytes, check_space):
 def package_and_unpack(image: Path, pending: Path, test_image: Path,
                        target_bytes: int, reserve_bytes: int, observe_free=None) -> tuple[int, str, str]:
     """Consume the cold RAW, producing a verified package and a target-sized test copy."""
+    initial = image.lstat()
     if (not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]*\.img', image.name)
-            or not stat.S_ISREG(image.lstat().st_mode)):
-        raise ValueError('Expected a regular .img input')
+            or not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1):
+        raise ValueError('Expected a single-link regular .img input')
     if (image.parent != pending.parent or image.parent != test_image.parent
             or len({image, pending, test_image}) != 3
             or os.path.lexists(pending) or os.path.lexists(test_image)):
         raise ValueError('Use distinct new package and test paths in the run directory')
-    raw_bytes = image.stat().st_size
+    raw_bytes = initial.st_size
     if not 0 < raw_bytes <= target_bytes or reserve_bytes < 0:
         raise ValueError('Invalid RAW size, target capacity, or space reserve')
 
@@ -147,6 +173,7 @@ def package_and_unpack(image: Path, pending: Path, test_image: Path,
         raw_hash = _compress(image, archive, check_space)
         check_space()
         _detached(image)
+        _check_frozen(image, initial)
         image.unlink()
         with test_image.open('xb') as data:
             test_owned = True

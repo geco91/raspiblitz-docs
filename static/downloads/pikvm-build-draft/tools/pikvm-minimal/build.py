@@ -38,9 +38,11 @@ SHUTDOWN = 'raspiblitz-image-shutdown'
 ISOLATION = b'\n[all]\n# PiKVM build isolation\ndtparam=pciex1=off\n'
 NVME_GUARD = b' module_blacklist=nvme'
 ID_PATTERN = r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}'
+RAW_PATTERN = r'raspiblitz-(?:min|fat)-v[0-9][a-zA-Z0-9.-]+-[0-9]{4}-[0-9]{2}-[0-9]{2}\.img'
 PORT = 2222
 GIB = 1024**3
 DEFAULT_PROFILE = STATE / 'minimal-profile.json'
+SETUP_STATES = (('noHDD', 'boot', '>=1TB'), ('waitsetup', 'setup', 'Please start Setup'))
 
 
 def require(condition, message):
@@ -67,8 +69,10 @@ def udc_state():
     return paths[0].read_text().strip().replace(' ', '-')
 
 
-def wait_off(timeout=150):
+def wait_off(timeout=900):
+    # Flushing a busy USB root can outlast SSH, HDMI and the power LED by minutes.
     end = time.monotonic() + timeout
+    reminder = time.monotonic() + 60
     detached_since = None
     while time.monotonic() < end:
         now = time.monotonic()
@@ -78,6 +82,10 @@ def wait_off(timeout=150):
             detached_since = now if detached_since is None else detached_since
         else:
             detached_since = None
+        if now >= reminder:
+            print(f'Waiting for stable USB detach. Leave both drives in place ({int(end - now)}s left).',
+                  flush=True)
+            reminder = now + 60
         time.sleep(1)
     raise RuntimeError('USB detach was not confirmed. The media remain reserved.')
 
@@ -91,6 +99,7 @@ def media(index):
 
 
 def insert(index, image, writable):
+    require(udc_state() == 'not-attached', 'USB host reconnected before media insertion')
     require(not media(index), f'USB drive {index} is occupied')
     run('kvmd-otgmsd', '-i', str(index), '--set-cdrom=0',
         f'--set-rw={int(writable)}', f'--set-image={image}')
@@ -109,7 +118,7 @@ def eject(index, expected):
 
 
 def api(route, method='GET'):
-    result = json.loads(output('curl', '--config', API_CONFIG, '--cacert',
+    result = json.loads(output('curl', '-q', '--config', API_CONFIG, '--cacert',
                                '/etc/kvmd/nginx/ssl/server.crt', '--noproxy', 'localhost',
                                '--resolve', 'localhost:443:127.0.0.1', '--max-time', '10',
                                '--fail', '--silent', '--show-error', '--request', method,
@@ -304,6 +313,18 @@ def prepare(image, work, profile, helper_uuid):
         return output('blkid', '-s', 'UUID', '-o', 'value', root_part)
 
 
+def fetch_installer(profile, script):
+    owner, commit, branch = profile['owner'], profile['commit'], profile['branch']
+    ref = f'refs/heads/{branch}'
+    found = output('timeout', '45', 'env', 'GIT_TERMINAL_PROMPT=0', 'git', 'ls-remote', '--exit-code', '--refs',
+                   f'https://github.com/{owner}/raspiblitz.git', ref)
+    require(found == f'{commit}\t{ref}', f'{owner}/{branch} has moved. Review the profile commit and blob.')
+    run('curl', '-q', '--fail', '--silent', '--show-error', '--location', '--proto', '=https',
+        '--max-time', '90', '--output', script,
+        f'https://raw.githubusercontent.com/{owner}/raspiblitz/{commit}/build_sdcard.sh')
+    require(output('git', 'hash-object', script) == profile['blob'], 'Installer blob mismatch')
+
+
 def make_helper(secure, profile, run_id, root_uuid, helper_uuid, mode):
     files = secure / 'files'
     files.mkdir(mode=0o700)
@@ -315,12 +336,7 @@ def make_helper(secure, profile, run_id, root_uuid, helper_uuid, mode):
     command = '/bin/bash /run/raspiblitz-image-build/guest.sh start'
     (files / 'authorized_keys').write_text(f'restrict,command="{command}" {public}\n')
     shutil.copyfile(TOOLS / 'pikvm-minimal/guest.sh', files / 'guest.sh')
-    owner, commit = profile['owner'], profile['commit']
-    script = files / 'build_sdcard.sh'
-    run('curl', '--fail', '--silent', '--show-error', '--location', '--proto', '=https',
-        '--max-time', '90', '--output', script,
-        f'https://raw.githubusercontent.com/{owner}/raspiblitz/{commit}/build_sdcard.sh')
-    require(output('git', 'hash-object', script) == profile['blob'], 'Installer blob mismatch')
+    fetch_installer(profile, files / 'build_sdcard.sh')
     values = {name.upper(): profile[name] for name in ('owner', 'branch', 'commit', 'blob', 'version')}
     values.update(RUN_ID=run_id, ROOT_UUID=root_uuid, MODE=mode, SSH_PORT=str(PORT),
                   CONTROLLER_EPOCH=str(int(time.time())))
@@ -462,6 +478,7 @@ def audit(image, work, profile):
             root = mounts.enter_context(mount(root_part, work / 'root', 'ro,noload,nodev,nosuid,noexec'))
             boot_dir = mounts.enter_context(mount(boot_part, work / 'boot', 'ro,nodev,nosuid,noexec'))
             audit_mounts(TOOLS / 'check-native-release.sh', root, boot_dir, profile['commit'], profile['version'])
+            verify_variant(regular_file_read(root, 'home/admin/raspiblitz.info', 65536), profile['variant'])
             config = regular_file_read(boot_dir, 'config.txt', 1024**2)
             require(b'# PiKVM build isolation' not in config, 'Retained PiKVM PCIe override')
             if profile['variant'] == 'fatpack':
@@ -482,8 +499,29 @@ def audit(image, work, profile):
             return packages
 
 
+def verify_variant(info, variant):
+    display = b'lcd' if variant == 'fatpack' else b'headless'
+    for key, value in ((b'cpu', b'aarch64'), (b'baseimage', b'raspios_arm64'), (b'displayClass', display)):
+        require([line for line in info.splitlines() if line.startswith(key + b'=')] == [key + b'=' + value],
+                f'Expected {key.decode()}={value.decode()} in the cold {variant} image')
+
+
 def validate_profile(path, variant):
-    data = json.loads(path.read_text())
+    def unique_fields(items):
+        require(len(dict(items)) == len(items), 'Duplicate profile field')
+        return dict(items)
+
+    data = json.loads(path.read_text(), object_pairs_hook=unique_fields)
+    require(isinstance(data, dict), 'Expected a JSON object in the build profile')
+    required = {'owner', 'branch', 'commit', 'blob', 'version', 'base_sha256', 'pishrink_sha256',
+                'mac', 'address', 'base', 'return_image', 'pishrink', 'factory_password_file'}
+    sizes = {'target_bytes', 'minimal_working_bytes', 'fatpack_working_bytes', 'fatpack_root_free_bytes',
+             'reserve_bytes'}
+    for key in sorted(required):
+        require(isinstance(data.get(key), str) and data[key], f'Missing or invalid profile field: {key}')
+    for key in data.keys() - required:
+        require(key in sizes, f'Unknown profile field: {key}')
+        require(type(data[key]) is int and data[key] > 0, f'Expected a positive integer for {key}')
     for key, pattern in (
             ('owner', r'[A-Za-z0-9][A-Za-z0-9-]*'), ('branch', r'[A-Za-z0-9][A-Za-z0-9._/-]*'),
             ('commit', r'[0-9a-f]{40}'), ('blob', r'[0-9a-f]{40}'), ('version', r'[0-9][A-Za-z0-9.-]+'),
@@ -493,27 +531,29 @@ def validate_profile(path, variant):
     run('git', 'check-ref-format', f'refs/heads/{data["branch"]}')
     data['address'] = str(ipaddress.IPv4Address(data['address']))
     for key in ('base', 'return_image', 'pishrink', 'factory_password_file'):
+        require(Path(data[key]).is_absolute(), f'Expected an absolute path for {key}')
         data[key] = Path(data[key]).resolve(strict=True)
+        require(data[key].is_file() and data[key].stat().st_size, f'Expected a non-empty file for {key}')
+    require(not data['base'].samefile(data['return_image']), 'Return system cannot be the Raspberry Pi OS input')
     require(data['return_image'].is_relative_to(MSD) and not data['return_image'].is_relative_to(STATE),
             'Return image must be an existing medium outside the build directory')
     password_stat = data['factory_password_file'].stat()
     require(stat.S_ISREG(password_stat.st_mode) and password_stat.st_uid == 0 and
             password_stat.st_mode & 0o077 == 0, 'Factory test-password file must be root-only')
-    data['target_bytes'] = int(data.get('target_bytes', 64_000_000_000))
+    data.setdefault('target_bytes', 64_000_000_000)
     require(data['target_bytes'] >= 32_000_000_000 and data['target_bytes'] % 512 == 0,
             'Expected a target capacity of at least 32 GB in complete 512-byte sectors')
     data['variant'] = variant
     if variant == 'fatpack':
-        data['fatpack_root_free_bytes'] = int(data.get('fatpack_root_free_bytes', 2 * GIB))
+        data.setdefault('fatpack_root_free_bytes', 2 * GIB)
         require(0 < data['fatpack_root_free_bytes'] < data['target_bytes'],
                 'Fatpack root free space must be positive and smaller than the target medium')
     default_size = 64_000_000_000 if variant == 'fatpack' else 24 * GIB
-    data['working_bytes'] = int(data.get(variant + '_working_bytes', default_size))
+    data['working_bytes'] = data.get(variant + '_working_bytes', default_size)
     minimum = 60_000_000_000 if variant == 'fatpack' else data['base'].stat().st_size
     require(data['working_bytes'] >= max(minimum, data['base'].stat().st_size) and data['working_bytes'] % 512 == 0,
             'Working medium is too small for the selected variant')
-    data['reserve_bytes'] = int(data.get('reserve_bytes', 8 * GIB))
-    require(data['reserve_bytes'] > 0, 'reserve_bytes must be positive')
+    data.setdefault('reserve_bytes', 8 * GIB)
     return data
 
 
@@ -595,12 +635,77 @@ def fetch_http(address, path, max_bytes):
     return request.stdout if request.returncode == 0 else b''
 
 
+def wait_for_setup_reboot(profile, known, work, root_uuid, previous_boot):
+    """Only entered after an authenticated stock guest announced its reboot."""
+    address = profile['address']
+    end = time.monotonic() + 240
+    snapshot_at = time.monotonic() + 24
+    prompted = False
+    while time.monotonic() < end:
+        time.sleep(2)
+        if udc_state() != 'configured' or not listening(address, 22):
+            if not prompted and time.monotonic() >= snapshot_at:
+                if firmware_prompt(work):
+                    click('reset')
+                    prompted = True
+                snapshot_at = time.monotonic() + 15
+            continue
+        try:
+            identity = stock_ssh(profile, known, 'set -e; findmnt -no UUID /; cat /proc/sys/kernel/random/boot_id; '
+                                 'grep -m 1 "^codeVersion=" /home/admin/_version.info')
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 255:
+                raise
+            continue  # SSH can close between the TCP probe and login during shutdown.
+        root, boot_id, version = identity.splitlines()
+        require(root == root_uuid and uuid.UUID(boot_id) and version == f'codeVersion="{profile["version"]}"',
+                'Unexpected system after first-boot restart')
+        if boot_id == previous_boot:
+            continue
+        check_stock_disks(profile, known)
+        require(not media(1) and not listening(address, PORT), 'Unexpected helper or build SSH after reboot')
+        return boot_id
+    raise RuntimeError('Announced first-boot restart did not complete on the pinned Pi')
+
+
+def check_minimal_setup(profile, known, work, root_uuid, boot_id):
+    # SSH starts before the drive scan. Read only the state fields, never source guest output.
+    command = "sed -n -E '/^(state|setupPhase|message)=/p' /home/admin/raspiblitz.info"
+    end = time.monotonic() + 360
+    restarted = None
+    while time.monotonic() < end:
+        lines = stock_ssh(profile, known, command).splitlines()
+        if not restarted and [line for line in lines if line.startswith('state=')] in (
+                ['state=reboot'], ["state='reboot'"]):
+            print('Minimal announced a first-boot restart. Waiting for the same Pi and a new boot ID.', flush=True)
+            restarted = wait_for_setup_reboot(profile, known, work, root_uuid, boot_id)
+            end = time.monotonic() + 300
+            continue
+        for state, phase, message in SETUP_STATES:
+            expected = {'state': state, 'setupPhase': phase, 'message': message}
+            if len(lines) == len(expected) and all(
+                    f'{key}={value}' in lines or f"{key}='{value}'" in lines for key, value in expected.items()):
+                probe = {'setup_state': state, 'setup_phase': phase, 'setup_message': message}
+                if restarted:
+                    probe['restart_boot_id'] = restarted
+                    # Check the mounted ext4 itself. A larger partition and fsexpanded=1
+                    # alone do not prove that the one-shot resize used the right USB disk.
+                    sizes = stock_ssh(profile, known, 'set -e; dev=$(findmnt -nro SOURCE /); '
+                                      'lsblk -bdnro SIZE "$dev"; stat -f -c "%b %S" /')
+                    partition, blocks, size = map(int, sizes.split())
+                    require(partition > 0 and blocks * size >= partition * 9 // 10,
+                            'Root filesystem still much smaller than its partition after first-boot restart')
+                    probe.update(root_partition_bytes=partition, root_filesystem_bytes=blocks * size)
+                return probe
+        time.sleep(2)
+    raise RuntimeError('Minimal boot reached SSH but did not reach noHDD/boot or waitsetup/setup')
+
+
 def check_web_setup(profile, known):
     checksum = stock_ssh(profile, known, 'sha256sum /home/admin/assets/nginx/www_public/index.html').split()
     require(checksum and re.fullmatch(r'[0-9a-f]{64}', checksum[0]), 'No built WebUI index on the stock Fatpack')
     expected = checksum[0]
     # Native drive discovery either waits for DATA or offers setup on the USB disk itself.
-    allowed = (('noHDD', 'boot', '>=1TB'), ('waitsetup', 'setup', 'Please start Setup'))
     # A cold nginx/API can take several attempts. SSH transport errors still end the probe.
     guest_status = ("curl -q --fail --silent --noproxy '*' --proto '=http' --max-time 5 "
                     "--max-filesize 65536 http://127.0.0.1/api/setup/status || true")
@@ -610,7 +715,7 @@ def check_web_setup(profile, known):
         if page and hashlib.sha256(page).hexdigest() == expected:
             try:
                 lan = json.loads(fetch_http(profile['address'], '/api/setup/status', 65536))
-                if isinstance(lan, dict) and (lan.get('state'), lan.get('setupPhase'), lan.get('message')) in allowed:
+                if isinstance(lan, dict) and (lan.get('state'), lan.get('setupPhase'), lan.get('message')) in SETUP_STATES:
                     local = json.loads(stock_ssh(profile, known, guest_status))
                     if local == lan:
                         return {'index_sha256': expected, 'setup_state': lan['state'],
@@ -671,19 +776,21 @@ def verify_test(work, profile, secure, root_uuid, build_boot, anchor_hosts):
     require(f'codeVersion="{profile["version"]}"' in values, 'Stock boot reported the wrong version')
     require(not media(1), 'Build helper is still inserted during stock boot')
     disks = check_stock_disks(profile, known)
-    web = check_web_setup(profile, known) if profile['variant'] == 'fatpack' else None
+    fatpack = profile['variant'] == 'fatpack'
+    setup = (check_web_setup(profile, known) if fatpack else
+             check_minimal_setup(profile, known, work, root_uuid, values[1]))
     boot_free = None
-    if web:
+    if fatpack:
         blocks, block_size = stock_ssh(profile, known, "stat -f -c '%a %S' /").split()
         boot_free = int(blocks) * int(block_size)
         require(boot_free >= profile['fatpack_root_free_bytes'],
                 f'Booted Fatpack root has {boot_free} bytes for apps; '
                 f'{profile["fatpack_root_free_bytes"]} bytes required')
     (work / 'test-boot.log').write_text(observed + f'\nBoot disk: {disks}\n'
-                                        + (f'WebUI and API: {json.dumps(web)}\n'
-                                           f'Root available to apps: {boot_free} bytes\n' if web else '')
+                                        + f'Setup probe: {json.dumps(setup)}\n'
+                                        + (f'Root available to apps: {boot_free} bytes\n' if fatpack else '')
                                         + 'Probe SSH key rejected and temporary port closed.\n')
-    return web, boot_free
+    return setup, boot_free
 
 
 def status(directory, value):
@@ -692,49 +799,86 @@ def status(directory, value):
     staged.replace(directory / 'status')
 
 
+def single_file(path):
+    observed = path.lstat()
+    return stat.S_ISREG(observed.st_mode) and observed.st_nlink == 1
+
+
+def remove_package(folder):
+    # A previous cleanup may have stopped halfway. Validate every remaining
+    # entry before removing any, including on a repeated download receipt.
+    require(not folder.is_symlink() and not folder.is_mount(), f'Unexpected package path: {folder}')
+    items = list(folder.iterdir())
+    for path in items:
+        require((path.name == 'build.json' or re.fullmatch(RAW_PATTERN + r'(?:\.gz(?:\.sha256)?|\.sha256)', path.name))
+                and single_file(path), f'Unexpected package file: {path}')
+    for path in items:
+        path.unlink()
+    folder.rmdir()
+
+
 def purge_finished(directory):
     value = (directory / 'status').read_text().strip()
     if value not in ('preparing', 'media-reserved', 'failed-detached', 'abort-tested', 'exported', 'downloaded'):
         return
-    for path in LUNS.glob('mass_storage.*/lun.*/file'):
-        attached = path.read_text().strip()
-        require(not attached or not Path(attached).is_relative_to(directory), 'Run is still attached')
-    images = list(directory.glob('*.img'))
+    attached = [name for path in LUNS.glob('mass_storage.*/lun.*/file') if (name := path.read_text().strip())]
+    require(not any(Path(name).resolve().is_relative_to(directory) for name in attached), 'Run is still attached')
+    images = [p for p in directory.glob('*.img') if p.name == 'test-boot.img' or re.fullmatch(RAW_PATTERN, p.name)]
     for image in images:
+        require(single_file(image) and not any(image.samefile(name) for name in attached),
+                f'Cannot safely remove {image}')
         require(not output('losetup', '-j', image), f'Loop device still owns {image.name}')
     for image in images:
         image.unlink()
     for stage in directory.glob('.rb-pack.*'):
         if re.fullmatch(r'\.rb-pack\.[A-Za-z0-9]{8}', stage.name):
-            require(stage.is_dir() and not stage.is_symlink(), 'Unexpected packaging directory')
-            shutil.rmtree(stage)
+            remove_package(stage)
     for folder in ('root', 'boot'):
         path = directory / folder
         if path.exists():
             path.rmdir()
     if value in ('preparing', 'media-reserved', 'failed-detached') and (directory / 'export').is_dir():
         # rename(export) is the publication point. A crash can precede the status write.
+        require(not (directory / 'export').is_symlink(), 'Unexpected export symlink')
         report = json.loads((directory / 'export/build.json').read_text())
         name = report['archive']
-        require(report['run'] == directory.name and re.fullmatch(r'raspiblitz-(?:min|fat)-[\w.-]+\.img\.gz', name)
+        require(report['run'] == directory.name and re.fullmatch(RAW_PATTERN + r'\.gz', name)
+                and single_file(directory / 'export' / name)
                 and sha256(directory / 'export' / name) == report['archive_sha256'],
                 'Interrupted export publication needs inspection')
         status(directory, 'exported')
         return
     if value in ('preparing', 'media-reserved', 'failed-detached'):
         if (directory / 'pending').is_dir():
-            shutil.rmtree(directory / 'pending')
-        status(directory, 'failed-detached')
+            remove_package(directory / 'pending')
+        if value != 'failed-detached':
+            status(directory, 'failed-detached')
     if value == 'downloaded' and (directory / 'export').is_dir():
-        for item in (directory / 'export').iterdir():
-            require(item.is_file() and not item.is_symlink(), 'Unexpected item in export directory')
-            item.unlink()
-        (directory / 'export').rmdir()
+        require(re.fullmatch(r'[0-9a-f]{64}', (directory / 'downloaded.sha256').read_text().strip()),
+                'Missing download receipt')
+        remove_package(directory / 'export')
 
 
 def work_dirs():
     return sorted(path for path in STATE.iterdir() if re.fullmatch(ID_PATTERN, path.name)
                   and path.is_dir() and not path.is_symlink() and (path / 'status').is_file())
+
+
+def list_runs(details):
+    for path in work_dirs():
+        state = (path / 'status').read_text().strip()
+        if not details:
+            print(path.name, state)
+            continue
+        item = {'RunId': path.name, 'Status': state, 'Archive': None, 'Bytes': None, 'Commit': None}
+        if state == 'exported':
+            try:
+                report = json.loads((path / 'export/build.json').read_text())
+                item.update(Archive=report['archive'], Bytes=report['archive_bytes'], Commit=report['commit'])
+            except FileNotFoundError:
+                # The collector may have acknowledged the run while listing it.
+                item['Status'] = (path / 'status').read_text().strip()
+        print(json.dumps(item))
 
 
 def restore(profile, work):
@@ -763,7 +907,7 @@ def restore(profile, work):
     print('Previous system medium booted and its SSH host identity was verified.', flush=True)
 
 
-def export_release(work, profile, archive, raw_bytes, raw_hash, archive_hash, space, packages, web,
+def export_release(work, profile, archive, raw_bytes, raw_hash, archive_hash, space, packages, setup,
                    cold_free, boot_free):
     run_id = work.name
     report = dict(run=run_id, commit=profile['commit'], blob=profile['blob'],
@@ -776,11 +920,13 @@ def export_release(work, profile, archive, raw_bytes, raw_hash, archive_hash, sp
                   storage_start_free_bytes=space.start, storage_min_sampled_free_bytes=space.minimum,
                   storage_reserve_bytes=space.reserve, storage_trim_reclaimed_bytes=space.trimmed,
                   debian_packages=packages)
+    require(setup and (setup['setup_state'], setup['setup_phase'], setup['setup_message']) in SETUP_STATES,
+            'Missing or invalid first-boot setup probe')
     if profile['variant'] == 'fatpack':
-        require(web, 'Fatpack LAN setup probe is missing')
+        require(re.fullmatch(r'[0-9a-f]{64}', setup.get('index_sha256', '')), 'Fatpack LAN check is missing')
         report.update(fatpack_root_free_bytes=profile['fatpack_root_free_bytes'],
                       fatpack_root_cold_available_bytes=cold_free, fatpack_root_boot_available_bytes=boot_free)
-        report['fatpack_web_probe'] = web
+        report['fatpack_web_probe'] = setup
         components = {}
         with (work / 'guest.log').open('rb') as log:
             for line in log:
@@ -790,6 +936,8 @@ def export_release(work, profile, archive, raw_bytes, raw_hash, archive_hash, sp
                     components[name] = {'branch': branch, 'commit': commit}
         require(set(components) == {'blitz_api', 'blitz_web'}, 'Missing Fatpack source revisions')
         report['fatpack_components'] = components
+    else:
+        report['minimal_setup_probe'] = setup
     pending = archive.parent
     (pending / 'build.json').write_text(json.dumps(report, indent=2) + '\n')
     restore(profile, work)
@@ -798,24 +946,83 @@ def export_release(work, profile, archive, raw_bytes, raw_hash, archive_hash, sp
     purge_finished(work)
     print(f'{archive.name} SHA-256 {archive_hash} ({raw_bytes} bytes uncompressed)', flush=True)
     print(f'Export ready: {work / "export"}', flush=True)
-    print(f'Windows: ./tools/pikvm-minimal/Get-Release.ps1 -RunId {run_id}', flush=True)
+    print(f'Windows: ./Get-Release.ps1 -RunId {run_id}', flush=True)
 
 
-def controller(profile, mode, start_stopped, requested_id):
-    require(slot(1).is_dir() and not media(1), 'Enable and empty the second PiKVM USB drive first')
-    for path in work_dirs():
-        purge_finished(path)
-    space = Storage(profile['reserve_bytes'])
-    print(f'PiKVM storage at start: {space.start} bytes free, {space.reserve} reserved.', flush=True)
-    space.check('preparation', max(profile['base'].stat().st_size, (32 if mode == 'fatpack' else 10) * GIB))
+def check_bench(profile, start_stopped):
+    require(slot(0).is_dir() and slot(1).is_dir() and not media(1),
+            'Enable both USB drives and empty drive 1 first')
     current = media(0)
     require(current in ('', str(profile['return_image'])), 'Unrecognized existing system medium')
+    if current:
+        require((slot(0) / 'ro').read_text().strip() == '0', 'Return system must be writable')
+    require(not output('losetup', '-j', profile['return_image']), 'Return medium is in use by a loop device')
     if not start_stopped:
         require(current and udc_state() == 'configured' and listening(profile['address'], 22),
                 'Expected the known running system, or start with --pi-stopped')
+        neighbors = json.loads(output('ip', '-j', 'neigh', 'show', 'to', profile['address']))
+        require(any(n.get('lladdr') == profile['mac'] for n in neighbors),
+                'Running Pi MAC differs from profile. Check the DHCP reservation and Ethernet connection.')
     else:
         require(udc_state() == 'not-attached', '--pi-stopped requires a detached USB host')
 
+
+def preflight(profile, start_stopped, *, check_only):
+    variant = profile['variant']
+    print(f'{variant} v{profile["version"]} from {profile["owner"]}/{profile["branch"]} '
+          f'({profile["commit"]})\nWorking disk: {profile["working_bytes"]} bytes. '
+          f'Target: {profile["target_bytes"]} bytes.', flush=True)
+    needed = ('bash blkid blockdev curl e2fsck env findmnt fsck.vfat git gzip ip kvmd-otgmsd '
+              'losetup lsblk mkfs.ext2 mount parted resize2fs ssh ssh-keygen sshpass sync '
+              'systemd-run tesseract timeout udevadm umount').split()
+    if variant == 'fatpack':
+        needed.extend(['partx', 'sfdisk'])
+    missing = [tool for tool in needed if not shutil.which(tool)]
+    require(not missing, 'Missing PiKVM tools: ' + ', '.join(missing))
+    for path in ('check-native-release.sh', 'pikvm-snapshot.py', 'pikvm-minimal/guest.sh'):
+        require((TOOLS / path).is_file(), f'Incomplete controller kit: missing {path}')
+    check_bench(profile, start_stopped)
+    require(isinstance(api('atx').get('leds', {}).get('power'), bool), 'Cannot read KVMD power state')
+    if not check_only:
+        for path in work_dirs():
+            purge_finished(path)
+    space = Storage(profile['reserve_bytes'])
+    floor = max(profile['base'].stat().st_size, (32 if variant == 'fatpack' else 10) * GIB)
+    print(f'Media store: {space.start / GIB:.2f} GiB free, {(floor + space.reserve) / GIB:.2f} GiB '
+          f'minimum including {space.reserve / GIB:.2f} GiB reserve.', flush=True)
+    if variant == 'fatpack' and space.start - space.reserve < 46_200_000_000:
+        print('Warning: the Fatpack trial used about 46.2 GB at peak. Collect old exports first.', flush=True)
+    space.check('preparation', floor)
+    if check_only:
+        with tempfile.TemporaryDirectory(dir='/run') as temp:
+            fetch_installer(profile, Path(temp) / 'build_sdcard.sh')
+        require(sha256(profile['pishrink']) == profile['pishrink_sha256'], 'Unexpected PiShrink revision')
+        print('Verifying the Raspberry Pi OS RAW. This may take a few minutes.', flush=True)
+        require(sha256(profile['base']) == profile['base_sha256'], 'Raspberry Pi OS RAW checksum mismatch')
+        print('Preflight passed. No build started or media changed.', flush=True)
+    return space
+
+
+@contextmanager
+def temporary_keys(run_id):
+    # Never rename or unlink a backing file which could still be presented on drive 1.
+    secure = Path(tempfile.mkdtemp(prefix=f'raspiblitz-{run_id}-', dir='/run'))
+    try:
+        yield secure
+    finally:
+        try:
+            held = media(1) == str(secure / 'helper.img')
+        except OSError:
+            held = True
+        if held:
+            print(f'Confirm USB detach and eject drive 1 before removing private helper files in {secure}.',
+                  file=sys.stderr, flush=True)
+        else:
+            shutil.rmtree(secure)
+
+
+def controller(profile, mode, start_stopped, requested_id):
+    space = preflight(profile, start_stopped, check_only=False)
     started = datetime.now(timezone.utc)
     run_id = requested_id or started.strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8]
     require(re.fullmatch(ID_PATTERN, run_id), 'Invalid run ID')
@@ -826,20 +1033,24 @@ def controller(profile, mode, start_stopped, requested_id):
     slug = 'fat' if profile['variant'] == 'fatpack' else 'min'
     image = work / f'raspiblitz-{slug}-v{profile["version"]}-{started:%Y-%m-%d}.img'
     helper_uuid = str(uuid.uuid4())
-    with tempfile.TemporaryDirectory(prefix='raspiblitz-image-', dir='/run') as temp:
-        secure = Path(temp)
+    with temporary_keys(run_id) as secure:
         helper = None
         lab_live = False
+        handover = False
         try:
             shrinker = secure / 'pishrink.sh'
             shutil.copyfile(profile['pishrink'], shrinker)
             require(sha256(shrinker) == profile['pishrink_sha256'], 'Unexpected PiShrink revision')
             root_uuid = prepare(image, work, profile, helper_uuid)
             helper = make_helper(secure, profile, run_id, root_uuid, helper_uuid, mode)
+            # Staging the RAW can take minutes. Recheck before touching the return system.
+            space.check('handover')
+            check_bench(profile, start_stopped)
             if not start_stopped:
                 click('power')
             wait_off()
             eject(0, profile['return_image'])
+            handover = True
             status(work, 'media-reserved')
             lab_live = True
             insert(0, image, writable=True)
@@ -853,9 +1064,9 @@ def controller(profile, mode, start_stopped, requested_id):
             lab_live = False
             space.trimmed = confirm_and_clean(image, work, run_id, result)
             if result == 'aborted':
+                restore(profile, work)
                 status(work, 'abort-tested')
                 purge_finished(work)
-                restore(profile, work)
                 print('Abort probe passed: local timer powered off the guest and the cold media checked clean.', flush=True)
                 return
 
@@ -875,18 +1086,18 @@ def controller(profile, mode, start_stopped, requested_id):
                 image, pending, test_image, profile['target_bytes'], space.reserve, space.observe)
             space.check('test boot')
             lab_live = True
-            web, boot_free = boot_test(test_image, work, profile, secure, root_uuid,
-                                       (work / 'boot-id').read_text().strip())
+            setup, boot_free = boot_test(test_image, work, profile, secure, root_uuid,
+                                         (work / 'boot-id').read_text().strip())
             lab_live = False
             export_release(work, profile, pending / (image.name + '.gz'), raw_bytes, raw_hash, archive_hash,
-                           space, packages, web, cold_free, boot_free)
+                           space, packages, setup, cold_free, boot_free)
         except BaseException:
             print(f'Lowest observed free space: {space.minimum} bytes (reserve {space.reserve}).', flush=True)
             if lab_live:
                 # The guest's local timer handles an unexpected SSH exit.
                 # Wait for the independent USB signal before touching either drive.
                 try:
-                    wait_off(timeout=720 if media(0) == str(work / 'test-boot.img') else 115)
+                    wait_off()
                     if helper is not None:
                         eject(1, helper)
                     active = media(0)
@@ -903,11 +1114,8 @@ def controller(profile, mode, start_stopped, requested_id):
                             print(f'Guest diagnostic log unavailable: {exc}', flush=True)
                 except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as exc:
                     print(f'Media recovery needs attention: {exc}', flush=True)
-                    # Preserve the temporary image while its USB drive is still configured.
-                    if helper is not None and media(1) == str(helper):
-                        secure.rename(Path('/run') / f'raspiblitz-held-{run_id}')
             if not lab_live:
-                if not media(0) and not media(1):
+                if handover and not media(0) and not media(1):
                     try:
                         restore(profile, work)
                     except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as exc:
@@ -929,7 +1137,8 @@ def receipt(run_id, digest):
         require(checksum.read_text().strip() == digest, 'Receipt does not match')
     else:
         report = json.loads((directory / 'export/build.json').read_text())
-        require(report['archive_sha256'] == digest, 'Receipt digest does not match the archived build')
+        require(report['run'] == run_id and report['archive_sha256'] == digest,
+                'Receipt does not match the archived build')
         checksum.write_text(digest + '\n')
         status(directory, 'downloaded')
     purge_finished(directory)
@@ -941,7 +1150,7 @@ def start_unit(args):
     require(re.fullmatch(ID_PATTERN, run_id), 'Invalid run ID')
     unit = 'rb-release-' + run_id
     print(f'Run {run_id}. Follow with: journalctl -fu {unit}', flush=True)
-    print(f'Windows pickup: ./tools/pikvm-minimal/Get-Release.ps1 -RunId {run_id}', flush=True)
+    print(f'Windows pickup: ./Get-Release.ps1 -RunId {run_id}', flush=True)
     run('systemd-run', '--collect', '--service-type=exec', '--unit=' + unit,
         *(['--wait'] if args.wait else []), sys.executable, '-u', Path(__file__).resolve(),
         'build', args.profile.resolve(), '--variant', args.variant, '--run-id', run_id,
@@ -953,17 +1162,23 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('start', 'build', 'abort-probe'):
-        job = commands.add_parser(name)
+    for name, description in (
+            ('check', 'Verify the bench, source, input hashes and available space without starting a build'),
+            ('start', 'Start a persistent build as a PiKVM systemd service'),
+            ('build', 'Run a foreground build (normally invoked by start)'),
+            ('abort-probe', 'Interrupt a disposable build to exercise guest shutdown and return boot')):
+        job = commands.add_parser(name, help=description)
         job.add_argument('profile', type=Path, nargs='?', default=DEFAULT_PROFILE)
-        if name in ('start', 'build'):
+        if name != 'abort-probe':
             job.add_argument('--variant', choices=('minimal', 'fatpack'), default='minimal')
         if name == 'start':
             job.add_argument('--wait', action='store_true')
-        job.add_argument('--run-id')
+        if name != 'check':
+            job.add_argument('--run-id')
         job.add_argument('--pi-stopped', action='store_true')
-    commands.add_parser('list')
-    ack = commands.add_parser('ack')
+    listing = commands.add_parser('list', help='List runs without changing the media store')
+    listing.add_argument('--details', action='store_true', help='Include archive, bytes and commit as JSON lines')
+    ack = commands.add_parser('ack', help='Confirm a verified local copy and remove its remote export')
     ack.add_argument('run_id')
     ack.add_argument('sha256')
     args = parser.parse_args()
@@ -972,26 +1187,30 @@ def main():
     if args.command == 'start':
         start_unit(args)
         return
-    run('kvmd-helper-otgmsd-remount', 'rw')
-    STATE.mkdir(mode=0o700, exist_ok=True)
-    require(not STATE.is_symlink() and STATE.stat().st_uid == 0 and
+    require(STATE.is_dir() and not STATE.is_symlink() and STATE.stat().st_uid == 0 and
             STATE.stat().st_mode & 0o077 == 0, 'Build directory must be root-only')
+    if args.command == 'list':
+        list_runs(args.details)
+        return
+    if args.command == 'check':
+        preflight(validate_profile(args.profile, args.variant), args.pi_stopped, check_only=True)
+        return
+    run('kvmd-helper-otgmsd-remount', 'rw')
     with (STATE / '.lock').open('a') as lock:
-        if args.command == 'list':
-            for path in work_dirs():
-                print(path.name, (path / 'status').read_text().strip())
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.exit(1, 'Another PiKVM build or collection is running.\n')
+        if args.command == 'ack':
+            receipt(args.run_id, args.sha256)
         else:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                parser.exit(1, 'Another PiKVM build or collection is running.\n')
-            if args.command == 'ack':
-                receipt(args.run_id, args.sha256)
-            else:
-                variant = getattr(args, 'variant', 'minimal')
-                mode = 'abort' if args.command == 'abort-probe' else ('fatpack' if variant == 'fatpack' else 'build')
-                controller(validate_profile(args.profile, variant), mode, args.pi_stopped, args.run_id)
+            variant = getattr(args, 'variant', 'minimal')
+            mode = 'abort' if args.command == 'abort-probe' else ('fatpack' if variant == 'fatpack' else 'build')
+            controller(validate_profile(args.profile, variant), mode, args.pi_stopped, args.run_id)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f'PiKVM release stopped: {exc}')
