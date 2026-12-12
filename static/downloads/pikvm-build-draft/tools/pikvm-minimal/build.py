@@ -616,6 +616,7 @@ def boot_test(image, work, profile, secure, root_uuid, build_boot):
         probe = verify_test(work, profile, secure, root_uuid, build_boot, known)
     finally:
         stock_ssh(profile, known, 'sudo -n systemctl poweroff')
+        (work / 'test-poweroff-requested').touch(exist_ok=False)
     wait_off()
     eject(0, image)
     with partitions(image, readonly=True) as (boot_part, root_part):
@@ -1021,6 +1022,15 @@ def temporary_keys(run_id):
             shutil.rmtree(secure)
 
 
+def wait_for_recovery(work):
+    # A first-boot resize can reboot before SSH reports its planned state.
+    # Even a several-second USB disconnect in that gap is not safe to eject.
+    if media(0) == str(work / 'test-boot.img'):
+        require((work / 'test-poweroff-requested').is_file(),
+                'First-boot poweroff unconfirmed. Keep drive 0 reserved and inspect the Pi console.')
+    wait_off()
+
+
 def controller(profile, mode, start_stopped, requested_id):
     space = preflight(profile, start_stopped, check_only=False)
     started = datetime.now(timezone.utc)
@@ -1097,7 +1107,7 @@ def controller(profile, mode, start_stopped, requested_id):
                 # The guest's local timer handles an unexpected SSH exit.
                 # Wait for the independent USB signal before touching either drive.
                 try:
-                    wait_off()
+                    wait_for_recovery(work)
                     if helper is not None:
                         eject(1, helper)
                     active = media(0)
